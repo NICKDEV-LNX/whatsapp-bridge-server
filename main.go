@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -49,12 +48,13 @@ var (
 	qrLock        sync.RWMutex
 
 	// Multi-account globals
-	multiLock       sync.RWMutex
-	globalContainer *sqlstore.Container
-	globalLogger    waLog.Logger
-	allClients      []*whatsmeow.Client
-	pairingQRCodes  = make(map[int]string)
-	pairingClients  = make(map[int]*whatsmeow.Client)
+	multiLock          sync.RWMutex
+	globalContainer    *sqlstore.Container
+	globalLogger       waLog.Logger
+	globalMessageStore *MessageStore
+	allClients         []*whatsmeow.Client
+	pairingQRCodes     = make(map[int]string)
+	pairingClients     = make(map[int]*whatsmeow.Client)
 )
 
 func getLoggedInClients() []*whatsmeow.Client {
@@ -69,11 +69,20 @@ func getLoggedInClients() []*whatsmeow.Client {
 	return list
 }
 
+func getPrimaryClient(fallback *whatsmeow.Client) *whatsmeow.Client {
+	multiLock.RLock()
+	defer multiLock.RUnlock()
+	if len(allClients) > 0 && allClients[0] != nil {
+		return allClients[0]
+	}
+	return fallback
+}
+
 func startPairingAccount(accIndex int) string {
 	multiLock.Lock()
 
 	// 1. Si ya está conectado y logueado
-	if accIndex <= len(allClients) && allClients[accIndex-1] != nil && allClients[accIndex-1].IsLoggedIn() {
+	if accIndex <= len(allClients) && allClients[accIndex-1] != nil && allClients[accIndex-1].IsLoggedIn() && allClients[accIndex-1].IsConnected() {
 		multiLock.Unlock()
 		return ""
 	}
@@ -138,6 +147,12 @@ func startPairingAccount(accIndex int) string {
 				multiLock.Lock()
 				pairingQRCodes[targetIdx] = ""
 				if targetIdx <= len(allClients) {
+					if oldCli := allClients[targetIdx-1]; oldCli != nil && oldCli != targetCli {
+						oldCli.Disconnect()
+						if oldCli.Store != nil && oldCli.Store.ID != nil {
+							_ = oldCli.Store.Delete(context.Background())
+						}
+					}
 					allClients[targetIdx-1] = targetCli
 				} else {
 					allClients = append(allClients, targetCli)
@@ -147,8 +162,6 @@ func startPairingAccount(accIndex int) string {
 				if globalLogger != nil {
 					globalLogger.Infof("[MultiAccount] Account %d paired successfully!", targetIdx)
 				}
-				go registerBridgeWithWorker()
-				go backupSessionToWorker(targetCli)
 				return
 			} else {
 				if globalLogger != nil {
@@ -229,6 +242,12 @@ func startPhonePairing(accIndex int, phone string) (string, error) {
 			if targetCli.IsLoggedIn() {
 				multiLock.Lock()
 				if targetIdx <= len(allClients) {
+					if oldCli := allClients[targetIdx-1]; oldCli != nil && oldCli != targetCli {
+						oldCli.Disconnect()
+						if oldCli.Store != nil && oldCli.Store.ID != nil {
+							_ = oldCli.Store.Delete(context.Background())
+						}
+					}
 					allClients[targetIdx-1] = targetCli
 				} else {
 					allClients = append(allClients, targetCli)
@@ -238,8 +257,6 @@ func startPhonePairing(accIndex int, phone string) (string, error) {
 				if globalLogger != nil {
 					globalLogger.Infof("[MultiAccount] Phone pairing success for Account %d!", targetIdx)
 				}
-				go registerBridgeWithWorker()
-				go backupSessionToWorker(targetCli)
 				return
 			}
 		}
@@ -255,112 +272,8 @@ func startPhonePairing(accIndex int, phone string) (string, error) {
 	return code, nil
 }
 
-func getWorkerConfig() (string, string) {
-	workerURL := os.Getenv("CLOUDFLARE_WORKER_URL")
-	if workerURL == "" {
-		workerURL = "https://tiktok-telegram-bot.shapiamaluci853.workers.dev"
-	}
-	bridgeSecret := os.Getenv("BRIDGE_SECRET")
-	if bridgeSecret == "" {
-		bridgeSecret = "nick_tiktok_secret_2026"
-	}
-	return workerURL, bridgeSecret
-}
-
-func restoreSessionFromWorker() {
-	workerURL, _ := getWorkerConfig()
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(workerURL + "/restore-session")
-	if err != nil {
-		fmt.Printf("[Restore] Error al conectar con Cloudflare Worker: %v\n", err)
-		return
-	}
-	defer resp.Body.Close()
-
-	var data struct {
-		Success bool   `json:"success"`
-		DB      string `json:"db"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return
-	}
-	if !data.Success || data.DB == "" {
-		fmt.Println("[Restore] No hay sesión previa guardada en Cloudflare KV.")
-		return
-	}
-
-	decoded, err := base64.StdEncoding.DecodeString(data.DB)
-	if err != nil {
-		fmt.Printf("[Restore] Error decodificando sesión base64: %v\n", err)
-		return
-	}
-
-	_ = os.MkdirAll("store", 0755)
-	err = os.WriteFile("store/whatsapp.db", decoded, 0644)
-	if err != nil {
-		fmt.Printf("[Restore] Error guardando store/whatsapp.db: %v\n", err)
-		return
-	}
-	fmt.Printf("[Restore] ¡Sesión de WhatsApp restaurada exitosamente desde Cloudflare KV (%d bytes)!\n", len(decoded))
-}
-
-func backupSessionToWorker(cli *whatsmeow.Client) {
-	if cli == nil || cli.Store == nil || cli.Store.ID == nil {
-		fmt.Println("[Backup] No hay sesión activa/logueada, omitiendo backup a KV.")
-		return
-	}
-	workerURL, bridgeSecret := getWorkerConfig()
-	time.Sleep(2 * time.Second) // Esperar a que SQLite complete transacciones
-	data, err := os.ReadFile("store/whatsapp.db")
-	if err != nil || len(data) == 0 {
-		return
-	}
-
-	encoded := base64.StdEncoding.EncodeToString(data)
-	payload, _ := json.Marshal(map[string]string{
-		"secret": bridgeSecret,
-		"db":     encoded,
-	})
-
-	req, err := http.NewRequest("POST", workerURL+"/backup-session", bytes.NewBuffer(payload))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Bridge-Secret", bridgeSecret)
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err == nil {
-		defer resp.Body.Close()
-		fmt.Printf("[Backup] ¡Sesión de WhatsApp respaldada exitosamente en Cloudflare KV (%d bytes)!\n", len(data))
-	} else {
-		fmt.Printf("[Backup] Error respaldando sesión: %v\n", err)
-	}
-}
-
-func registerBridgeWithWorker() {
-	workerURL, bridgeSecret := getWorkerConfig()
-	renderURL := os.Getenv("RENDER_EXTERNAL_URL")
-	if renderURL == "" {
-		renderURL = "https://whatsapp-bridge-server-0ia4.onrender.com"
-	}
-	payload, _ := json.Marshal(map[string]string{
-		"bridge_url": renderURL,
-		"secret":     bridgeSecret,
-	})
-	for i := 0; i < 8; i++ {
-		resp, err := http.Post(workerURL+"/register-bridge", "application/json", bytes.NewBuffer(payload))
-		if err == nil && resp.StatusCode == 200 {
-			fmt.Printf("[Bridge] Successfully auto-registered %s with Cloudflare Worker!\n", renderURL)
-			resp.Body.Close()
-			break
-		}
-		if resp != nil {
-			resp.Body.Close()
-		}
-		time.Sleep(3 * time.Second)
-	}
+func openBrowser(url string) {
+	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 }
 
 var (
@@ -1724,7 +1637,6 @@ func handleViewOnceIntercept(c *whatsmeow.Client, msg *events.Message, inner *wa
 	var mediaType string
 	var ext string
 	var caption string
-	var isVideo bool
 
 	if img := inner.GetImageMessage(); img != nil {
 		mediaType = "image"
@@ -1733,7 +1645,6 @@ func handleViewOnceIntercept(c *whatsmeow.Client, msg *events.Message, inner *wa
 	} else if vid := inner.GetVideoMessage(); vid != nil {
 		mediaType = "video"
 		ext = "mp4"
-		isVideo = true
 		caption = vid.GetCaption()
 	} else if aud := inner.GetAudioMessage(); aud != nil {
 		mediaType = "audio"
@@ -1779,41 +1690,6 @@ func handleViewOnceIntercept(c *whatsmeow.Client, msg *events.Message, inner *wa
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, string(msg.Info.ID), ownPhone, senderJID.String(), senderUser, senderName, mediaType, filename, caption, ts.Format(time.RFC3339))
 	}
-
-	// Notify Cloudflare Worker / Telegram
-	renderURL := os.Getenv("RENDER_EXTERNAL_URL")
-	if renderURL == "" {
-		renderURL = "https://whatsapp-bridge-server-0ia4.onrender.com"
-	}
-	renderURL = strings.TrimRight(renderURL, "/")
-	mediaURL := fmt.Sprintf("%s/media/viewonce/%s", renderURL, filename)
-
-	workerURL, bridgeSecret := getWorkerConfig()
-	notifyPayload, _ := json.Marshal(map[string]interface{}{
-		"secret":        bridgeSecret,
-		"message_id":    string(msg.Info.ID),
-		"sender_phone":  senderUser,
-		"sender_name":   senderName,
-		"account_phone": ownPhone,
-		"account_index": accIdx,
-		"caption":       caption,
-		"media_url":     mediaURL,
-		"is_video":      isVideo,
-	})
-
-	client := &http.Client{Timeout: 20 * time.Second}
-	req, reqErr := http.NewRequest("POST", workerURL+"/api/notify-view-once", bytes.NewBuffer(notifyPayload))
-	if reqErr == nil {
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Bridge-Secret", bridgeSecret)
-		resp, postErr := client.Do(req)
-		if postErr == nil {
-			defer resp.Body.Close()
-			debugLog("[AntiViewOnce] 📲 Notified Cloudflare Worker, status: %d", resp.StatusCode)
-		} else {
-			debugLog("[AntiViewOnce] ⚠️ Error notifying Cloudflare Worker: %v", postErr)
-		}
-	}
 }
 
 func handleMessageEvent(c *whatsmeow.Client, msg *events.Message) {
@@ -1858,6 +1734,17 @@ func handleMessageEvent(c *whatsmeow.Client, msg *events.Message) {
 		if inner, isVO := isViewOnceMessage(msg.Message); isVO && inner != nil {
 			debugLog("[AntiViewOnce] 🔍 Detected ViewOnce message %s! Triggering intercept...", msg.Info.ID)
 			go handleViewOnceIntercept(c, msg, inner)
+		}
+	}
+
+	// 3. Process regular and media messages
+	if msg.Message != nil {
+		content := extractTextContent(msg.Message)
+		mediaType, filename, _, _, _, _, _ := extractMediaInfo(msg.Message)
+		fmt.Printf("\n🔥🔥🔥 [INCOMING MESSAGE] Chat=%s Sender=%s Text=%q Media=%s (%s) 🔥🔥🔥\n\n", chatStr, msg.Info.Sender, content, mediaType, filename)
+
+		if globalMessageStore != nil {
+			handleMessage(c, globalMessageStore, msg, globalLogger)
 		}
 	}
 }
@@ -2008,6 +1895,14 @@ func setupClientEventHandlers(c *whatsmeow.Client) {
 			handleMessageEvent(c, evt)
 		case *events.Presence:
 			handlePresenceEvent(c, evt)
+		case *events.HistorySync:
+			if globalMessageStore != nil {
+				go handleHistorySync(c, globalMessageStore, evt, globalLogger)
+			}
+		case *events.LoggedOut:
+			if globalLogger != nil {
+				globalLogger.Warnf("[WhatsApp] Sesión cerrada/caducada (LoggedOut: %v). Requiere nueva vinculación.", evt.Reason)
+			}
 		}
 	})
 }
@@ -2255,6 +2150,15 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		if mediaType != "" {
 
 			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			go func(mid, cjid string) {
+				time.Sleep(500 * time.Millisecond)
+				_, fn, p, _, err := downloadMedia(client, messageStore, mid, cjid)
+				if err == nil {
+					fmt.Printf("[AutoDownload] Successfully saved media %s to %s\n", fn, p)
+				} else {
+					fmt.Printf("[AutoDownload] Error downloading media %s: %v\n", mid, err)
+				}
+			}(msg.Info.ID, chatJID)
 
 		} else if content != "" {
 
@@ -2288,57 +2192,8 @@ type ScrapeResponse struct {
 }
 
 func handleSocialLinkAutoReply(client *whatsmeow.Client, msg *events.Message, content string) {
-	if strings.Contains(content, "Descargado por tu Bot") || strings.Contains(content, "⏳ *Descargando") {
-		return
-	}
-	link := socialMediaRegex.FindString(content)
-	if link == "" {
-		return
-	}
-
-	chatJID := msg.Info.Chat.String()
-	fmt.Printf("[AutoBot] Enlace detectado en chat %s: %s\n", chatJID, link)
-
-	// Notificar procesamiento
-	sendWhatsAppMessage(client, chatJID, "⏳ *Descargando contenido...*\n_Extrayendo en máxima resolución sin marcas de agua..._", "", nil)
-
-	workerURL, _ := getWorkerConfig()
-	scrapeEndpoint := fmt.Sprintf("%s/api/scrape?url=%s", workerURL, url.QueryEscape(link))
-
-	httpClient := &http.Client{Timeout: 45 * time.Second}
-	resp, err := httpClient.Get(scrapeEndpoint)
-	if err != nil {
-		fmt.Printf("[AutoBot] Error llamando a scrape: %v\n", err)
-		sendWhatsAppMessage(client, chatJID, "❌ Error de conexión al descargar el video.", "", nil)
-		return
-	}
-	defer resp.Body.Close()
-
-	var scrapeRes ScrapeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&scrapeRes); err != nil || !scrapeRes.Success {
-		fmt.Printf("[AutoBot] Fallo al extraer contenido: %v | err: %s\n", err, scrapeRes.Error)
-		sendWhatsAppMessage(client, chatJID, "⚠️ No se pudo procesar este enlace. Asegúrate de que sea público.", "", nil)
-		return
-	}
-
-	caption := fmt.Sprintf("✨ *%s*\n👤 *%s*\n🤖 *Descargado por tu Bot*", scrapeRes.Item.Title, scrapeRes.Item.Author)
-
-	if scrapeRes.Item.VideoURL != "" {
-		fmt.Printf("[AutoBot] Enviando video a %s (%s)...\n", chatJID, scrapeRes.Item.VideoURL)
-		ok, sendMsg := sendWhatsAppMessage(client, chatJID, caption, scrapeRes.Item.VideoURL, nil)
-		if !ok {
-			fmt.Printf("[AutoBot] Error enviando video: %s\n", sendMsg)
-		}
-	} else if scrapeRes.Item.IsImages && len(scrapeRes.Item.Images) > 0 {
-		for i, imgUrl := range scrapeRes.Item.Images {
-			imgCaption := ""
-			if i == 0 {
-				imgCaption = caption
-			}
-			sendWhatsAppMessage(client, chatJID, imgCaption, imgUrl, nil)
-			time.Sleep(500 * time.Millisecond)
-		}
-	}
+	// Disabled: Cloudflare Worker is no longer used
+	return
 }
 
 
@@ -2777,72 +2632,63 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 			accNum = a
 		}
 
-		if accNum > 1 {
-			// Si se envió un número telefónico, generar código de 8 dígitos para vincular sin cámara
-			if phone != "" {
-				code, err := startPhonePairing(accNum, phone)
-				w.Header().Set("Content-Type", "application/json")
-				if err != nil {
-					json.NewEncoder(w).Encode(map[string]interface{}{
-						"success": false,
-						"account": accNum,
-						"error":   err.Error(),
-					})
-				} else {
-					json.NewEncoder(w).Encode(map[string]interface{}{
-						"success":      true,
-						"account":      accNum,
-						"pairing_code": code,
-					})
-				}
-				return
-			}
-
-			qr := startPairingAccount(accNum)
-			multiLock.RLock()
-			var isConn, isLog bool
-			var jid string
-			var targetCli *whatsmeow.Client
-			if accNum <= len(allClients) && allClients[accNum-1] != nil {
-				targetCli = allClients[accNum-1]
-			} else if pc, exists := pairingClients[accNum]; exists {
-				targetCli = pc
-			}
-			if targetCli != nil {
-				isConn = targetCli.IsConnected()
-				isLog = targetCli.IsLoggedIn()
-				if targetCli.Store != nil && targetCli.Store.ID != nil {
-					jid = targetCli.Store.ID.String()
-				}
-			}
-			multiLock.RUnlock()
-
+		// Si se envió un número telefónico, generar código de 8 dígitos para vincular sin cámara (soporta Cuenta 1, 2, etc.)
+		if phone != "" {
+			code, err := startPhonePairing(accNum, phone)
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"account":   accNum,
-				"qr":        qr,
-				"connected": isConn,
-				"logged_in": isLog,
-				"jid":       jid,
-			})
+			if err != nil {
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success": false,
+					"account": accNum,
+					"error":   err.Error(),
+				})
+			} else {
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success":      true,
+					"account":      accNum,
+					"pairing_code": code,
+				})
+			}
 			return
 		}
 
-		// Cuenta 1 (por defecto)
-		qrLock.RLock()
-		qr := currentQRCode
-		qrLock.RUnlock()
-		var jidStr string
-		if client != nil && client.Store != nil && client.Store.ID != nil {
-			jidStr = client.Store.ID.String()
+		qr := ""
+		if accNum == 1 {
+			qrLock.RLock()
+			qr = currentQRCode
+			qrLock.RUnlock()
 		}
+
+		multiLock.RLock()
+		var isConn, isLog bool
+		var jid string
+		var targetCli *whatsmeow.Client
+		if accNum <= len(allClients) && allClients[accNum-1] != nil {
+			targetCli = allClients[accNum-1]
+		} else if pc, exists := pairingClients[accNum]; exists {
+			targetCli = pc
+		}
+		if targetCli != nil {
+			isConn = targetCli.IsConnected()
+			isLog = targetCli.IsLoggedIn()
+			if targetCli.Store != nil && targetCli.Store.ID != nil {
+				jid = targetCli.Store.ID.String()
+			}
+		}
+		multiLock.RUnlock()
+
+		// Si la cuenta no está conectada/logueada y no hay QR activo (ej. sesión caducada), iniciar emparejamiento fresco
+		if (!isLog || !isConn) && qr == "" {
+			qr = startPairingAccount(accNum)
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"account":   1,
+			"account":   accNum,
 			"qr":        qr,
-			"connected": client != nil && client.IsConnected(),
-			"logged_in": client != nil && client.IsLoggedIn(),
-			"jid":       jidStr,
+			"connected": isConn,
+			"logged_in": isLog,
+			"jid":       jid,
 		})
 	})
 
@@ -2880,27 +2726,35 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		})
 	})
 
-	// Página web interactiva para vincular Cuenta 2 (o cualquier cuenta)
+	// Página web interactiva para vincular Cuenta 1, Cuenta 2 (o cualquier cuenta) por QR o Número de Teléfono
 	http.HandleFunc("/pair/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.TrimPrefix(r.URL.Path, "/pair/")
 		if parts == "favicon.ico" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		accNum := 2
-		if n, err := strconv.Atoi(parts); err == nil && n >= 2 {
+		accNum := 1
+		if n, err := strconv.Atoi(parts); err == nil && n >= 1 {
 			accNum = n
 		}
 
-		qr := startPairingAccount(accNum)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-
 		multiLock.RLock()
 		var loggedIn bool
+		var phoneNum string
 		if accNum <= len(allClients) && allClients[accNum-1] != nil {
-			loggedIn = allClients[accNum-1].IsLoggedIn()
+			c := allClients[accNum-1]
+			loggedIn = c.IsLoggedIn() && c.IsConnected()
+			if c.Store != nil && c.Store.ID != nil {
+				phoneNum = c.Store.ID.User
+			}
 		}
 		multiLock.RUnlock()
+
+		qr := ""
+		if !loggedIn {
+			qr = startPairingAccount(accNum)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 		accTitle := strconv.Itoa(accNum)
 		html := `<!DOCTYPE html>
@@ -2911,39 +2765,94 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
     <title>Vincular Cuenta ` + accTitle + ` - WhatsApp Bridge</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
-        .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 32px; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.3); }
-        h1 { margin-top: 0; font-size: 24px; color: #38bdf8; }
-        .badge { display: inline-block; padding: 6px 16px; border-radius: 9999px; font-weight: 600; font-size: 14px; margin-bottom: 24px; }
+        .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 28px; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.3); }
+        .tabs { display: flex; gap: 8px; justify-content: center; margin-bottom: 20px; }
+        .tab { padding: 8px 16px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 14px; background: #334155; color: #cbd5e1; }
+        .tab.active { background: #0284c7; color: #ffffff; }
+        h1 { margin-top: 0; font-size: 22px; color: #38bdf8; }
+        .badge { display: inline-block; padding: 6px 16px; border-radius: 9999px; font-weight: 600; font-size: 14px; margin-bottom: 18px; }
         .connected { background: #065f46; color: #34d399; }
         .waiting { background: #854d0e; color: #fde047; }
-        .qr-container { background: #ffffff; padding: 16px; border-radius: 12px; display: inline-block; margin-bottom: 20px; }
-        .qr-container img { width: 280px; height: 280px; display: block; }
-        p { color: #94a3b8; font-size: 14px; line-height: 1.5; margin: 0 0 16px; }
+        .qr-container { background: #ffffff; padding: 14px; border-radius: 12px; display: inline-block; margin-bottom: 16px; }
+        .qr-container img { width: 240px; height: 240px; display: block; }
+        .phone-box { background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-top: 16px; text-align: left; }
+        .phone-box h3 { margin: 0 0 8px; font-size: 15px; color: #e2e8f0; }
+        .input-row { display: flex; gap: 8px; margin-top: 8px; }
+        input[type="text"] { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #1e293b; color: #f8fafc; font-size: 15px; }
+        button { padding: 10px 14px; border-radius: 8px; border: none; background: #22c55e; color: #052e16; font-weight: 700; cursor: pointer; font-size: 14px; }
+        button:disabled { opacity: 0.6; cursor: wait; }
+        .code-display { margin-top: 12px; padding: 12px; background: #064e3b; border-radius: 8px; color: #34d399; font-size: 24px; font-weight: 800; letter-spacing: 3px; text-align: center; display: none; }
+        p { color: #94a3b8; font-size: 13px; line-height: 1.5; margin: 0 0 12px; }
     </style>
 </head>
 <body>
     <div class="card">
+        <div class="tabs">
+            <a href="/pair/1" class="tab ` + func() string { if accNum == 1 { return "active" }; return "" }() + `">Cuenta 1</a>
+            <a href="/pair/2" class="tab ` + func() string { if accNum == 2 { return "active" }; return "" }() + `">Cuenta 2</a>
+        </div>
         <h1>Vincular Cuenta ` + accTitle + ` de WhatsApp</h1>`
 
 		if loggedIn {
 			html += `
-        <div class="badge connected">✓ CUENTA ` + accTitle + ` CONECTADA</div>
-        <p>Esta cuenta de WhatsApp ya está vinculada y lista para publicar estados en simultáneo.</p>`
-		} else if qr != "" {
-			qrImgURL := "https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=" + url.QueryEscape(qr)
-			html += `
-        <div class="badge waiting">⏳ ESCANEAR CON WHATSAPP #` + accTitle + `</div>
-        <p>Abre tu segundo WhatsApp > <b>Dispositivos vinculados</b> > <b>Vincular un dispositivo</b> y escanea este código:</p>
+        <div class="badge connected">✓ CUENTA ` + accTitle + ` CONECTADA (` + phoneNum + `)</div>
+        <p>Esta cuenta de WhatsApp ya está vinculada y lista para publicar estados.</p>`
+		} else {
+			if qr != "" {
+				qrImgURL := "https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=" + url.QueryEscape(qr)
+				html += `
+        <div class="badge waiting">⏳ LISTO PARA VINCULAR CUENTA ` + accTitle + `</div>
+        <p><b>Opción 1 (QR):</b> Abre WhatsApp > <b>Dispositivos vinculados</b> > <b>Vincular un dispositivo</b>:</p>
         <div class="qr-container">
             <img src="` + qrImgURL + `" alt="QR Code Cuenta ` + accTitle + `" />
-        </div>
-        <p>El código se actualiza automáticamente.</p>
-        <script>setTimeout(function(){ location.reload(); }, 4000);</script>`
-		} else {
+        </div>`
+			} else {
+				html += `
+        <div class="badge waiting">⏳ GENERANDO SESIÓN...</div>
+        <p>Puedes esperar unos segundos para el QR o usar tu número telefónico abajo.</p>`
+			}
 			html += `
-        <div class="badge waiting">⏳ INICIANDO EMPAREJAMIENTO...</div>
-        <p>Generando código de vinculación para la segunda cuenta. Espera unos segundos...</p>
-        <script>setTimeout(function(){ location.reload(); }, 3000);</script>`
+        <div class="phone-box">
+            <h3>Opción 2 (Desde este mismo teléfono, sin cámara):</h3>
+            <p>Ingresa tu número con código de país (ej: <b>51933346919</b>):</p>
+            <div class="input-row">
+                <input type="text" id="phoneInput" placeholder="519XXXXXXXX" />
+                <button id="pairBtn" onclick="requestCode()">Obtener Código</button>
+            </div>
+            <div id="codeBox" class="code-display"></div>
+            <p id="codeHint" style="margin-top:8px; display:none;">En tu WhatsApp ve a <b>Dispositivos vinculados &gt; Vincular un dispositivo &gt; Vincular con el número de teléfono</b> e ingresa este código.</p>
+        </div>
+        <script>
+            let reloadTimer = setTimeout(function(){ location.reload(); }, 12000);
+            async function requestCode() {
+                clearTimeout(reloadTimer);
+                const phone = document.getElementById('phoneInput').value.trim();
+                if (!phone) return alert('Ingresa tu número con código de país');
+                const btn = document.getElementById('pairBtn');
+                btn.disabled = true; btn.innerText = 'Generando...';
+                try {
+                    const res = await fetch('/api/qr?account=` + accTitle + `&phone=' + encodeURIComponent(phone));
+                    const data = await res.json();
+                    if (data.success && data.pairing_code) {
+                        const box = document.getElementById('codeBox');
+                        box.innerText = data.pairing_code;
+                        box.style.display = 'block';
+                        document.getElementById('codeHint').style.display = 'block';
+                        setInterval(async () => {
+                            const st = await fetch('/api/accounts').then(r => r.json());
+                            const acc = (st.accounts || []).find(a => a.index === ` + accTitle + ` && a.logged_in && a.connected);
+                            if (acc) location.reload();
+                        }, 3000);
+                    } else {
+                        alert('Error: ' + (data.error || 'No se pudo generar el código'));
+                    }
+                } catch (e) {
+                    alert('Error de conexión: ' + e.message);
+                } finally {
+                    btn.disabled = false; btn.innerText = 'Obtener Código';
+                }
+            }
+        </script>`
 		}
 
 		html += `
@@ -2969,7 +2878,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WhatsApp Cloud Bridge</title>
+    <title>WhatsApp Local Bridge</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
         .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 32px; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.3); }
@@ -2985,12 +2894,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 </head>
 <body>
     <div class="card">
-        <h1>WhatsApp Cloud Bridge</h1>`
+        <h1>WhatsApp Local Bridge</h1>`
 		if loggedIn {
 			html += `
         <div class="status-badge status-connected">✓ CONECTADO A WHATSAPP</div>
-        <p>El puente en la nube está enlazado correctamente con WhatsApp y listo para recibir envíos desde Telegram.</p>
-        <p style="color: #38bdf8; font-size: 13px;">Registrado con Cloudflare Worker 24/7</p>`
+        <p>El puente local está conectado correctamente con WhatsApp y listo para operar.</p>`
 		} else if qr != "" {
 			qrImgURL := "https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=" + url.QueryEscape(qr)
 			html += fmt.Sprintf(`
@@ -3157,6 +3065,123 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(results)
+	})
+
+	// Handler to ping and pull the latest chat state for a specific phone number without sending a message
+	http.HandleFunc("/api/chat-state", func(w http.ResponseWriter, r *http.Request) {
+		phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+		if phone == "" {
+			phone = "933537817"
+		}
+		clean := ""
+		for _, ch := range phone {
+			if ch >= '0' && ch <= '9' {
+				clean += string(ch)
+			}
+		}
+		if len(clean) == 9 && clean[0] == '9' {
+			clean = "51" + clean
+		}
+
+		multiLock.RLock()
+		var targetCli *whatsmeow.Client
+		if len(allClients) > 0 && allClients[0] != nil && allClients[0].IsConnected() {
+			targetCli = allClients[0]
+		}
+		multiLock.RUnlock()
+
+		if targetCli == nil {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   "No active WhatsApp client connected",
+			})
+			return
+		}
+
+		ctx := r.Context()
+		pnJID := types.NewJID(clean, types.DefaultUserServer)
+
+		// 1. Check presence on WhatsApp
+		isOnWA, err := targetCli.IsOnWhatsApp(ctx, []string{clean})
+		var queryResult types.IsOnWhatsAppResponse
+		if err == nil && len(isOnWA) > 0 {
+			queryResult = isOnWA[0]
+		}
+
+		targetJID := pnJID
+		if queryResult.IsIn && !queryResult.JID.IsEmpty() {
+			targetJID = queryResult.JID
+		}
+
+		// 2. Invisible presence subscription (pings server node without notifying contact or sending messages)
+		_ = targetCli.SubscribePresence(ctx, targetJID)
+		_ = targetCli.SubscribePresence(ctx, pnJID)
+
+		// 3. User Info (devices, picture ID, verified name)
+		var userInfo map[types.JID]types.UserInfo
+		if uInfo, err := targetCli.GetUserInfo(ctx, []types.JID{targetJID, pnJID}); err == nil {
+			userInfo = uInfo
+		}
+
+		// 4. Profile Picture
+		var picURL string
+		if pic, err := targetCli.GetProfilePictureInfo(ctx, targetJID, &whatsmeow.GetProfilePictureParams{}); err == nil && pic != nil {
+			picURL = pic.URL
+		}
+
+		// 5. Business Profile
+		var bProfile *types.BusinessProfile
+		if bp, err := targetCli.GetBusinessProfile(ctx, pnJID); err == nil {
+			bProfile = bp
+		}
+
+		// 6. Check local messages in messageStore
+		var localMsgs []Message
+		if messageStore != nil {
+			if ms, err := messageStore.GetMessages(targetJID.String(), 20); err == nil {
+				localMsgs = append(localMsgs, ms...)
+			}
+			if targetJID.String() != pnJID.String() {
+				if ms, err := messageStore.GetMessages(pnJID.String(), 20); err == nil {
+					localMsgs = append(localMsgs, ms...)
+				}
+			}
+		}
+
+		// 7. Check contact in Store.Contacts
+		var contactFound bool
+		var contactName string
+		if targetCli.Store != nil && targetCli.Store.Contacts != nil {
+			if c, err := targetCli.Store.Contacts.GetContact(ctx, targetJID); err == nil && c.Found {
+				contactFound = true
+				contactName = c.FullName
+				if contactName == "" {
+					contactName = c.PushName
+				}
+				if contactName == "" {
+					contactName = c.BusinessName
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":          true,
+			"queried_phone":    phone,
+			"normalized_phone": clean,
+			"target_jid":       targetJID.String(),
+			"is_on_whatsapp":   queryResult.IsIn,
+			"verified_name":    queryResult.VerifiedName,
+			"contact_found":    contactFound,
+			"contact_name":     contactName,
+			"profile_pic_url":  picURL,
+			"user_info":        userInfo,
+			"business_profile": bProfile,
+			"local_messages":   localMsgs,
+			"message_count":    len(localMsgs),
+			"presence_pinged":  true,
+		})
 	})
 
 	// Handler to inspect status privacy and contact status
@@ -3550,7 +3575,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		}
 
 		outputPath := filepath.Join(os.TempDir(), fmt.Sprintf("yt_%s.mp4", vidID))
-		baseURL := "https://whatsapp-bridge-server-0ia4.onrender.com"
+		baseURL := "http://localhost:8080"
 		if r.Host != "" {
 			scheme := "https"
 			if strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "127.0.0.1") {
@@ -3578,7 +3603,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		cmd := exec.CommandContext(ctx, ytBin,
 			"--no-warnings",
 			"--remote-components", "ejs:github",
-			"-f", "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+			"-f", "bv*[vcodec^=avc][ext=mp4]+ba[ext=m4a]/b[vcodec^=avc][ext=mp4]/bv*[vcodec^=avc]+ba/bv*[ext=mp4]+ba[ext=m4a]/b",
 			"--merge-output-format", "mp4",
 			"-o", outputPath,
 			targetURL,
@@ -3681,11 +3706,15 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		}
 		defer rows.Close()
 
-		renderURL := os.Getenv("RENDER_EXTERNAL_URL")
-		if renderURL == "" {
-			renderURL = "https://whatsapp-bridge-server-0ia4.onrender.com"
+		baseURL := "http://localhost:8080"
+		if r.Host != "" {
+			scheme := "https"
+			if strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "127.0.0.1") {
+				scheme = "http"
+			}
+			baseURL = fmt.Sprintf("%s://%s", scheme, r.Host)
 		}
-		renderURL = strings.TrimRight(renderURL, "/")
+		baseURL = strings.TrimRight(baseURL, "/")
 
 		type ViewOnceItem struct {
 			ID           string `json:"id"`
@@ -3712,7 +3741,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 					SenderName:   sName,
 					MediaType:    mType,
 					Filename:     fname,
-					MediaURL:     fmt.Sprintf("%s/media/viewonce/%s", renderURL, fname),
+					MediaURL:     fmt.Sprintf("%s/media/viewonce/%s", baseURL, fname),
 					Caption:      capStr,
 					CreatedAt:    cAt,
 					TimeAgo:      formatTimeAgo(t),
@@ -4072,8 +4101,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 
 		// 2. ENVIAR A CHAT PERSONAL DE WHATSAPP (SOLO SI SE SOLICITA EXPLÍCITAMENTE "nk")
 		if req.Action == "nk" {
+			primaryCli := getPrimaryClient(client)
 			if req.VideoURL != "" && !req.IsImages {
-				ok, msg := sendWhatsAppMessage(client, targetRecipient, personalMsg, req.VideoURL, nil)
+				ok, msg := sendWhatsAppMessage(primaryCli, targetRecipient, personalMsg, req.VideoURL, nil)
 				if !ok {
 					errs = append(errs, fmt.Sprintf("Personal Video: %s", msg))
 				} else {
@@ -4092,7 +4122,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 					} else {
 						caption = fmt.Sprintf("📸 Foto %d/%d", idx+1, totalImgs)
 					}
-					ok, msg := sendWhatsAppMessage(client, targetRecipient, caption, imgURL, nil)
+					ok, msg := sendWhatsAppMessage(primaryCli, targetRecipient, caption, imgURL, nil)
 					if !ok {
 						errs = append(errs, fmt.Sprintf("Foto %d: %s", idx+1, msg))
 					}
@@ -4239,62 +4269,39 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 
 
 	// Start the server
-
 	serverAddr := fmt.Sprintf(":%d", port)
-
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
-
-
 	// Run server in a goroutine so it doesn't block
-
 	go func() {
-
 		if err := http.ListenAndServe(serverAddr, nil); err != nil {
-
 			fmt.Printf("REST API server error: %v\n", err)
-
 		}
-
 	}()
 
+	// Automatically open browser on startup for the user
+	go func() {
+		time.Sleep(1 * time.Second)
+		openBrowser(fmt.Sprintf("http://localhost:%d/", port))
+	}()
 }
 
-
-
 func main() {
-
 	// Set official Chrome on Windows OS info so WhatsApp doesn't block device pairing
-
 	store.SetOSInfo("Windows", [3]uint32{10, 0, 22631})
-
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
 
-
-
 	// Set up logger
-
 	logger := waLog.Stdout("Client", "INFO", true)
-
 	logger.Infof("Starting WhatsApp client...")
 
-
-
 	// Create database connection for storing session data
-
 	dbLog := waLog.Stdout("Database", "INFO", true)
-
-
 
 	// Create directory for database if it doesn't exist
 	if err := os.MkdirAll("store", 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
-	}
-
-	// Restaurar sesión de WhatsApp desde Cloudflare KV si la base de datos local no existe o está incompleta (< 100 KB)
-	if fi, err := os.Stat("store/whatsapp.db"); os.IsNotExist(err) || fi.Size() < 100000 {
-		restoreSessionFromWorker()
 	}
 
 	container, err := sqlstore.New(context.Background(), "sqlite", "file:store/whatsapp.db?_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_pragma=busy_timeout(10000)", dbLog)
@@ -4353,10 +4360,11 @@ func main() {
 		logger.Errorf("Failed to initialize message store: %v", err)
 		return
 	}
+	globalMessageStore = messageStore
 	defer messageStore.Close()
 	_ = initStatusTrackerDB()
 
-	// Start REST API server immediately so Cloud hosts (like Render) detect open port instantly
+	// Start local REST API server
 	startRESTServer(client, messageStore, 8080)
 
 	// Background connection & pairing logic
@@ -4367,7 +4375,6 @@ func main() {
 				qrLock.Lock()
 				currentQRCode = ""
 				qrLock.Unlock()
-				go backupSessionToWorker(client)
 				break
 			}
 
@@ -4400,8 +4407,6 @@ func main() {
 						currentQRCode = ""
 						qrLock.Unlock()
 						logger.Infof("QR pairing success!")
-						go registerBridgeWithWorker()
-						go backupSessionToWorker(client)
 						return
 					} else {
 						logger.Warnf("QRChannel event: %s (err: %v)", evt.Event, evt.Error)
@@ -4423,7 +4428,6 @@ func main() {
 					time.Sleep(5 * time.Second)
 					continue
 				}
-				go registerBridgeWithWorker()
 				break
 			}
 		}
@@ -4437,7 +4441,6 @@ func main() {
 		}
 		if client.IsConnected() && client.Store != nil && client.Store.ID != nil {
 			logger.Infof("WhatsApp client successfully connected and online with JID: %s", client.Store.ID.String())
-			go backupSessionToWorker(client)
 		}
 	}()
 
@@ -4882,6 +4885,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
 
 							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+						go func(mid, cjid string) {
+							_, fn, p, _, err := downloadMedia(client, messageStore, mid, cjid)
+							if err == nil {
+								fmt.Printf("[AutoDownload History] Successfully saved %s to %s\n", fn, p)
+							}
+						}(msgID, chatJID)
 
 					} else {
 
