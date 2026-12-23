@@ -1702,6 +1702,19 @@ func handleMessageEvent(c *whatsmeow.Client, msg *events.Message) {
 
 	// 1. Estados de WhatsApp (Status Broadcast)
 	if msg.Info.Chat == types.StatusBroadcastJID || msg.Info.Chat.User == "status" {
+		if msg.Message != nil {
+			var ctxInf *waProto.ContextInfo
+			if img := msg.Message.GetImageMessage(); img != nil {
+				ctxInf = img.GetContextInfo()
+			} else if vid := msg.Message.GetVideoMessage(); vid != nil {
+				ctxInf = vid.GetContextInfo()
+			} else if ext := msg.Message.GetExtendedTextMessage(); ext != nil {
+				ctxInf = ext.GetContextInfo()
+			}
+			mciJSON, _ := json.Marshal(msg.Message.GetMessageContextInfo())
+			ctxJSON, _ := json.Marshal(ctxInf)
+			debugLog("[StatusInspect] MsgID=%s FromMe=%v MCI=%s Ctx=%s", msg.Info.ID, msg.Info.IsFromMe, string(mciJSON), string(ctxJSON))
+		}
 		if msg.Info.IsFromMe {
 			ownPhone := ""
 			if c.Store != nil && c.Store.ID != nil {
