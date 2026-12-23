@@ -35,6 +35,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -953,6 +954,15 @@ func sendWhatsAppMessageFull(client *whatsmeow.Client, recipient string, message
 
 		}
 
+	}
+
+	if recipient == "status" || recipient == "status@broadcast" {
+		if ctxInfo == nil {
+			ctxInfo = &waProto.ContextInfo{}
+		}
+		ctxInfo.FeatureEligibilities = &waE2E.ContextInfo_FeatureEligibilities{
+			CanBeReshared: proto.Bool(true),
+		}
 	}
 
 
