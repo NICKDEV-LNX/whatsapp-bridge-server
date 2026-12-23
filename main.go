@@ -3603,7 +3603,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		cmd := exec.CommandContext(ctx, ytBin,
 			"--no-warnings",
 			"--remote-components", "ejs:github",
-			"-f", "bv*[vcodec^=avc][ext=mp4]+ba[ext=m4a]/b[vcodec^=avc][ext=mp4]/bv*[vcodec^=avc]+ba/bv*[ext=mp4]+ba[ext=m4a]/b",
+			"-f", "bv*[vcodec^=avc][ext=mp4]+ba[ext=m4a]/b[vcodec^=avc][ext=mp4]/hd/sd/bv*[ext=mp4]+ba[ext=m4a]/b",
 			"--merge-output-format", "mp4",
 			"-o", outputPath,
 			targetURL,
