@@ -3583,7 +3583,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 			}
 			baseURL = fmt.Sprintf("%s://%s", scheme, r.Host)
 		}
-		publicMediaURL := fmt.Sprintf("%s/media/youtube/%s.mp4", baseURL, vidID)
+		publicMediaURL := fmt.Sprintf("%s/media/youtube/%s.mp4?v=2", baseURL, vidID)
 
 		// Check if file already downloaded and valid (>100KB)
 		if fi, err := os.Stat(outputPath); err == nil && fi.Size() > 100000 {
