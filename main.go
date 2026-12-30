@@ -3000,7 +3000,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 			req.Message, req.MediaPath, req.ViewOnce, req.AccountIndex, req.Recipient)
 
 		// Select client based on account_index (default to primary client)
-		targetCli := client
+		targetCli := getPrimaryClient(client)
 		if req.AccountIndex > 0 {
 			multiLock.RLock()
 			if req.AccountIndex <= len(allClients) && allClients[req.AccountIndex-1] != nil {
@@ -3088,6 +3088,140 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(results)
+	})
+
+	// Handler to list and search joined WhatsApp groups, contacts, and recent chats
+	http.HandleFunc("/api/chats", func(w http.ResponseWriter, r *http.Request) {
+		query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("query")))
+		chatType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
+		if chatType == "" {
+			chatType = "all"
+		}
+		accNum := 1
+		if a, err := strconv.Atoi(r.URL.Query().Get("account")); err == nil && a >= 1 {
+			accNum = a
+		}
+		limit := 50
+		if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && l > 0 && l <= 200 {
+			limit = l
+		}
+
+		targetCli := getPrimaryClient(client)
+		multiLock.RLock()
+		if accNum <= len(allClients) && allClients[accNum-1] != nil {
+			targetCli = allClients[accNum-1]
+		}
+		multiLock.RUnlock()
+
+		if targetCli == nil || !targetCli.IsConnected() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("La Cuenta %d no está conectada a WhatsApp.", accNum),
+			})
+			return
+		}
+
+		type ChatEntry struct {
+			JID          string `json:"jid"`
+			Name         string `json:"name"`
+			Type         string `json:"type"`
+			Participants int    `json:"participants,omitempty"`
+		}
+
+		seen := make(map[string]bool)
+		var matches []ChatEntry
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+
+		addEntry := func(e ChatEntry) {
+			if e.JID == "" || seen[e.JID] {
+				return
+			}
+			if query != "" {
+				if !strings.Contains(strings.ToLower(e.Name), query) && !strings.Contains(strings.ToLower(e.JID), query) {
+					return
+				}
+			}
+			seen[e.JID] = true
+			matches = append(matches, e)
+		}
+
+		// 1. Live WhatsApp groups
+		if chatType == "all" || chatType == "groups" || chatType == "group" {
+			if groups, err := targetCli.GetJoinedGroups(ctx); err == nil {
+				for _, g := range groups {
+					if g == nil {
+						continue
+					}
+					addEntry(ChatEntry{
+						JID:          g.JID.String(),
+						Name:         g.Name,
+						Type:         "group",
+						Participants: len(g.Participants),
+					})
+				}
+			}
+		}
+
+		// 2. Synced contacts (including business names)
+		if (chatType == "all" || chatType == "contacts" || chatType == "contact") && targetCli.Store != nil && targetCli.Store.Contacts != nil {
+			if allC, err := targetCli.Store.Contacts.GetAllContacts(ctx); err == nil {
+				for jid, c := range allC {
+					name := strings.TrimSpace(c.FullName)
+					if name == "" {
+						name = strings.TrimSpace(c.BusinessName)
+					}
+					if name == "" {
+						name = strings.TrimSpace(c.PushName)
+					}
+					if name == "" {
+						name = jid.User
+					}
+					addEntry(ChatEntry{
+						JID:  jid.String(),
+						Name: name,
+						Type: "contact",
+					})
+				}
+			}
+		}
+
+		// 3. Recent chats from local SQLite message store
+		if chatType == "all" && messageStore != nil && messageStore.db != nil {
+			if rows, err := messageStore.db.Query("SELECT jid, COALESCE(name, '') FROM chats ORDER BY last_message_time DESC LIMIT 100"); err == nil {
+				defer rows.Close()
+				for rows.Next() {
+					var jidStr, nameStr string
+					if err := rows.Scan(&jidStr, &nameStr); err == nil {
+						t := "contact"
+						if strings.HasSuffix(jidStr, "@g.us") {
+							t = "group"
+						}
+						if nameStr == "" {
+							nameStr = jidStr
+						}
+						addEntry(ChatEntry{
+							JID:  jidStr,
+							Name: nameStr,
+							Type: t,
+						})
+					}
+				}
+			}
+		}
+
+		if len(matches) > limit {
+			matches = matches[:limit]
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"total":   len(matches),
+			"chats":   matches,
+		})
 	})
 
 	// Handler to ping and pull the latest chat state for a specific phone number without sending a message
