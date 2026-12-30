@@ -3317,6 +3317,155 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 		})
 	})
 
+	// Handler to list and search stored WhatsApp messages (for MCP list_messages)
+	http.HandleFunc("/api/messages", func(w http.ResponseWriter, r *http.Request) {
+		if messageStore == nil || messageStore.db == nil {
+			http.Error(w, "Message store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		query := strings.TrimSpace(r.URL.Query().Get("query"))
+		sender := strings.TrimSpace(r.URL.Query().Get("sender"))
+		limit := 25
+		if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && l > 0 && l <= 100 {
+			limit = l
+		}
+
+		sqlStr := `
+			SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid), COALESCE(m.sender, ''),
+			       COALESCE(m.content, ''), m.timestamp, m.is_from_me, COALESCE(m.media_type, ''), COALESCE(m.filename, '')
+			FROM messages m
+			LEFT JOIN chats c ON m.chat_jid = c.jid
+			WHERE 1=1`
+		var args []interface{}
+		if chatJID != "" {
+			sqlStr += " AND m.chat_jid = ?"
+			args = append(args, chatJID)
+		}
+		if query != "" {
+			sqlStr += " AND LOWER(m.content) LIKE LOWER(?)"
+			args = append(args, "%"+query+"%")
+		}
+		if sender != "" {
+			sqlStr += " AND m.sender LIKE ?"
+			args = append(args, "%"+sender+"%")
+		}
+		sqlStr += " ORDER BY m.timestamp DESC LIMIT ?"
+		args = append(args, limit)
+
+		rows, err := messageStore.db.Query(sqlStr, args...)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		defer rows.Close()
+
+		type MsgItem struct {
+			ID        string `json:"id"`
+			ChatJID   string `json:"chat_jid"`
+			ChatName  string `json:"chat_name"`
+			Sender    string `json:"sender"`
+			Content   string `json:"content"`
+			Timestamp string `json:"timestamp"`
+			IsFromMe  bool   `json:"is_from_me"`
+			MediaType string `json:"media_type,omitempty"`
+			Filename  string `json:"filename,omitempty"`
+		}
+		var msgs []MsgItem
+		for rows.Next() {
+			var it MsgItem
+			var ts time.Time
+			if err := rows.Scan(&it.ID, &it.ChatJID, &it.ChatName, &it.Sender, &it.Content, &ts, &it.IsFromMe, &it.MediaType, &it.Filename); err == nil {
+				it.Timestamp = ts.Format(time.RFC3339)
+				msgs = append(msgs, it)
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":  true,
+			"total":    len(msgs),
+			"messages": msgs,
+		})
+	})
+
+	// Handler to inspect chat details, last interaction, and shared chats for a contact
+	http.HandleFunc("/api/chat-info", func(w http.ResponseWriter, r *http.Request) {
+		if messageStore == nil || messageStore.db == nil {
+			http.Error(w, "Message store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+		cleanPhone := strings.TrimPrefix(phone, "+")
+		if chatJID == "" && cleanPhone != "" {
+			chatJID = cleanPhone + "@s.whatsapp.net"
+		}
+		if chatJID == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Se requiere 'chat_jid' o 'phone'."})
+			return
+		}
+
+		var chatName string
+		var lastTime time.Time
+		_ = messageStore.db.QueryRow("SELECT COALESCE(name, ''), last_message_time FROM chats WHERE jid = ?", chatJID).Scan(&chatName, &lastTime)
+
+		var lastMsgID, lastSender, lastContent, lastMedia string
+		var lastMsgTime time.Time
+		var lastFromMe bool
+		err := messageStore.db.QueryRow(`
+			SELECT id, COALESCE(sender, ''), COALESCE(content, ''), timestamp, is_from_me, COALESCE(media_type, '')
+			FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT 1`, chatJID).
+			Scan(&lastMsgID, &lastSender, &lastContent, &lastMsgTime, &lastFromMe, &lastMedia)
+
+		var lastMsg map[string]interface{}
+		if err == nil {
+			lastMsg = map[string]interface{}{
+				"id":         lastMsgID,
+				"sender":     lastSender,
+				"content":    lastContent,
+				"timestamp":  lastMsgTime.Format(time.RFC3339),
+				"is_from_me": lastFromMe,
+				"media_type": lastMedia,
+			}
+		}
+
+		// Find all chats where this sender has appeared
+		searchKey := cleanPhone
+		if searchKey == "" {
+			searchKey = strings.Split(chatJID, "@")[0]
+		}
+		var sharedChats []map[string]string
+		if searchKey != "" {
+			if rows, err := messageStore.db.Query(`
+				SELECT DISTINCT m.chat_jid, COALESCE(c.name, m.chat_jid)
+				FROM messages m LEFT JOIN chats c ON m.chat_jid = c.jid
+				WHERE m.sender LIKE ? OR m.chat_jid LIKE ? LIMIT 25`, "%"+searchKey+"%", "%"+searchKey+"%"); err == nil {
+				defer rows.Close()
+				for rows.Next() {
+					var cj, cn string
+					if rows.Scan(&cj, &cn) == nil {
+						sharedChats = append(sharedChats, map[string]string{"jid": cj, "name": cn})
+					}
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":           true,
+			"jid":               chatJID,
+			"name":              chatName,
+			"last_message_time": lastTime.Format(time.RFC3339),
+			"last_message":      lastMsg,
+			"related_chats":     sharedChats,
+		})
+	})
+
 	// Handler to ping and pull the latest chat state for a specific phone number without sending a message
 	http.HandleFunc("/api/chat-state", func(w http.ResponseWriter, r *http.Request) {
 		phone := strings.TrimSpace(r.URL.Query().Get("phone"))
