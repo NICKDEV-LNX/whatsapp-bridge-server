@@ -2471,9 +2471,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 
 
-	// Generate a local path for the file
-
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Generate a unique local path prefixed with messageID to avoid collisions across same-second images
+	safeMsgID := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(messageID)
+	localPath = fmt.Sprintf("%s/%s_%s", chatDir, safeMsgID, filename)
 
 
 
