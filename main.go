@@ -3042,6 +3042,99 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 
 	})
 
+	// Handler to send native interactive WhatsApp Polls
+	http.HandleFunc("/api/send-poll", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			Recipient       string   `json:"recipient"`
+			Question        string   `json:"question"`
+			Options         []string `json:"options"`
+			SelectableCount int      `json:"selectable_count"`
+			AccountIndex    int      `json:"account_index"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		req.Recipient = strings.TrimSpace(req.Recipient)
+		req.Question = strings.TrimSpace(req.Question)
+		if req.Recipient == "" || req.Question == "" || len(req.Options) < 2 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   "Se requiere 'recipient', 'question' y al menos 2 'options'.",
+			})
+			return
+		}
+
+		targetCli := getPrimaryClient(client)
+		if req.AccountIndex > 0 {
+			multiLock.RLock()
+			if req.AccountIndex <= len(allClients) && allClients[req.AccountIndex-1] != nil {
+				targetCli = allClients[req.AccountIndex-1]
+			}
+			multiLock.RUnlock()
+		}
+
+		if targetCli == nil || !targetCli.IsConnected() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   "La cuenta de WhatsApp no está conectada.",
+			})
+			return
+		}
+
+		var recipientJID types.JID
+		var err error
+		if strings.Contains(req.Recipient, "@") {
+			recipientJID, err = types.ParseJID(req.Recipient)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": err.Error()})
+				return
+			}
+		} else {
+			clean := strings.TrimPrefix(req.Recipient, "+")
+			recipientJID = types.JID{User: clean, Server: "s.whatsapp.net"}
+		}
+
+		selectable := req.SelectableCount
+		if selectable < 0 || selectable > len(req.Options) {
+			selectable = 1
+		}
+		if selectable == 0 && req.SelectableCount == 0 {
+			// Default to single choice (1) unless explicitly set to >1 or multiple
+			selectable = 1
+		}
+
+		pollMsg := targetCli.BuildPollCreation(req.Question, req.Options, selectable)
+		resp, sendErr := targetCli.SendMessage(context.Background(), recipientJID, pollMsg)
+		w.Header().Set("Content-Type", "application/json")
+		if sendErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   sendErr.Error(),
+			})
+			return
+		}
+
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":    true,
+			"message_id": resp.ID,
+			"recipient":  recipientJID.String(),
+		})
+	})
+
 	// Handler for querying synced contacts and status privacy for diagnostics
 	http.HandleFunc("/api/contacts", func(w http.ResponseWriter, r *http.Request) {
 		multiLock.RLock()
