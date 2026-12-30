@@ -2563,14 +2563,29 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 
 
-	// Download the media using whatsmeow client
-
-	mediaData, err := client.Download(context.Background(), downloader)
-
-	if err != nil {
-
-		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
-
+	// Download the media using fresh media connection via DownloadMediaWithPath first (avoids 403 on expired URLs)
+	var mediaData []byte
+	var dlErr error
+	if strings.HasPrefix(directPath, "/") {
+		mediaData, dlErr = client.DownloadMediaWithPath(
+			context.Background(),
+			directPath,
+			fileEncSHA256,
+			fileSHA256,
+			mediaKey,
+			waMediaType,
+			string(waMediaType),
+			false,
+		)
+	}
+	if dlErr != nil || len(mediaData) == 0 {
+		mediaData, err = client.Download(context.Background(), downloader)
+		if err != nil {
+			if dlErr != nil {
+				return false, "", "", "", fmt.Errorf("failed to download media (path=%v, url=%v)", dlErr, err)
+			}
+			return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
+		}
 	}
 
 
