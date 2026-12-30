@@ -2245,6 +2245,8 @@ type DownloadMediaResponse struct {
 
 	Path     string `json:"path,omitempty"`
 
+	MediaURL string `json:"media_url,omitempty"`
+
 }
 
 
@@ -4565,6 +4567,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 
 
 
+	// Serve downloaded WhatsApp media files from store/ so remote MCP clients (Gemini) can fetch PDFs/images
+	http.Handle("/media/store/", http.StripPrefix("/media/store/", http.FileServer(http.Dir("store"))))
+
 	// Handler for downloading media
 
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
@@ -4607,9 +4612,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 
 
 
-		// Download the media
-
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
+		// Download the media using the active primary client
+		primaryCli := getPrimaryClient(client)
+		success, mediaType, filename, path, err := downloadMedia(primaryCli, messageStore, req.MessageID, req.ChatJID)
 
 
 
@@ -4649,6 +4654,22 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 
 
 
+		// Build public HTTPS URL for the downloaded file
+		mediaURL := ""
+		if storeAbs, err1 := filepath.Abs("store"); err1 == nil {
+			if absPath, err2 := filepath.Abs(path); err2 == nil {
+				if rel, err3 := filepath.Rel(storeAbs, absPath); err3 == nil && !strings.HasPrefix(rel, "..") {
+					scheme := "https"
+					if strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "127.0.0.1") {
+						scheme = "http"
+					}
+					if r.Host != "" {
+						mediaURL = fmt.Sprintf("%s://%s/media/store/%s", scheme, r.Host, filepath.ToSlash(rel))
+					}
+				}
+			}
+		}
+
 		// Send successful response
 
 		json.NewEncoder(w).Encode(DownloadMediaResponse{
@@ -4660,6 +4681,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, defau
 			Filename: filename,
 
 			Path:     path,
+
+			MediaURL: mediaURL,
 
 		})
 
