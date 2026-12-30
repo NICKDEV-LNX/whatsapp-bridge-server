@@ -2567,14 +2567,18 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var mediaData []byte
 	var dlErr error
 	if strings.HasPrefix(directPath, "/") {
+		pathForDownload := directPath
+		if !strings.Contains(pathForDownload, "?") {
+			pathForDownload += "?"
+		}
 		mediaData, dlErr = client.DownloadMediaWithPath(
 			context.Background(),
-			directPath,
+			pathForDownload,
 			fileEncSHA256,
 			fileSHA256,
 			mediaKey,
 			waMediaType,
-			string(waMediaType),
+			"",
 			false,
 		)
 	}
