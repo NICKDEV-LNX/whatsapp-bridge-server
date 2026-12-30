@@ -2003,10 +2003,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	// Check for image message
 
 	if img := msg.GetImageMessage(); img != nil {
-
+		u := img.GetURL()
+		if u == "" {
+			u = img.GetDirectPath()
+		}
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
-
-			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+			u, img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 
 	}
 
@@ -2015,10 +2017,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	// Check for video message
 
 	if vid := msg.GetVideoMessage(); vid != nil {
-
+		u := vid.GetURL()
+		if u == "" {
+			u = vid.GetDirectPath()
+		}
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
-
-			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+			u, vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 
 	}
 
@@ -2027,10 +2031,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	// Check for audio message
 
 	if aud := msg.GetAudioMessage(); aud != nil {
-
+		u := aud.GetURL()
+		if u == "" {
+			u = aud.GetDirectPath()
+		}
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
-
-			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+			u, aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
 
 	}
 
@@ -2047,10 +2053,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			filename = "document_" + time.Now().Format("20060102_150405")
 
 		}
-
+		u := doc.GetURL()
+		if u == "" {
+			u = doc.GetDirectPath()
+		}
 		return "document", filename,
-
-			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+			u, doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 
 	}
 
@@ -2616,37 +2624,20 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 func extractDirectPathFromURL(url string) string {
 
-	// The direct path is typically in the URL, we need to extract it
-
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-
-
-	// Find the path part after the domain
+	// Preserve signed query parameters (?ccb=...&oh=...&oe=...) because DownloadMediaWithPath appends &hash=...
+	if strings.HasPrefix(url, "/") {
+		return url
+	}
 
 	parts := strings.SplitN(url, ".net/", 2)
 
 	if len(parts) < 2 {
 
-		return url // Return original URL if parsing fails
+		return url
 
 	}
 
-
-
-	pathPart := parts[1]
-
-
-
-	// Remove query parameters
-
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-
-
-	// Create proper direct path format
-
-	return "/" + pathPart
+	return "/" + parts[1]
 
 }
 
